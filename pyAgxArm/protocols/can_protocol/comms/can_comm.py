@@ -8,13 +8,16 @@ from enum import IntEnum, auto
 from platform import system
 
 from .core.can_comm_base import CanCommBase
-from .can_sys_utils import CanSystemInfoBase, LinuxSocketCanSystemInfo
+from .can_sys_utils import CanSystemInfoBase, LinuxSocketCanSystemInfo, WindowsCanSystemInfo
+
+
+_IS_WINDOWS = system() == "Windows"
 
 
 def create_can_comm_config(
     *,
-    channel: str = "can0",
-    interface: str = "socketcan",
+    channel: str = "0" if _IS_WINDOWS else "can0",
+    interface: str = "gs_usb" if _IS_WINDOWS else "socketcan",
     bitrate: int = 1_000_000,
     enable_check_can: bool = True,
     auto_connect: bool = True,
@@ -51,7 +54,7 @@ class CanComm:
         if platform_system == "Linux" or platform_system == "Darwin":
             return CanCommLinux(config, comm_type)
         elif platform_system == "Windows":
-            return None
+            return CanCommWindows(config, comm_type)
         else:
             raise RuntimeError(f"Unsupported platform: {platform_system}")
 
@@ -242,6 +245,135 @@ class CanCommLinux(CanCommBase):
         if self._bitrate is not None and not (actual_bitrate == self._bitrate):
             raise ValueError(
                 f"CAN port {self._channel} bitrate is {actual_bitrate} bps, expected {self._bitrate} bps.")
+
+class CanCommWindows(CanCommBase):
+    """CAN communication for Windows via python-can (gs_usb, pcan, slcan, kvaser, etc.).
+
+    Unlike CanCommLinux, this uses a **single** ThreadSafeBus for both send and
+    recv.  The dual-bus pattern in CanCommLinux exists only to work around
+    SocketCAN's local loopback; non-SocketCAN interfaces do not have this issue,
+    and opening two USB handles to the same device would likely conflict.
+    """
+
+    CAN_STATUS = CanCommLinux.CAN_STATUS
+
+    def __init__(self, config: dict, comm_type: str = "can") -> None:
+        super().__init__()
+        self._config = config.copy()
+        self._comm_type = comm_type
+        self._type = self._comm_type
+        self._channel = self._config['channel']
+        self._interface = (
+            self._config['interface']
+            if 'interface' in self._config
+            else self._config.get('bustype', 'gs_usb')
+        )
+        self._bitrate = self._config.get('bitrate', 1000000)
+        self._enable_check_can = self._config.get('enable_check_can', False)
+        self._auto_connect = self._config.get('auto_connect', False)
+        self._timeout = self._config.get('timeout', 1.0)
+        self.recv_bus = None
+        self.send_bus = None
+        self._is_connected = False
+        self._is_stopped = False
+        self.sysinfo: CanSystemInfoBase = WindowsCanSystemInfo
+        if self._enable_check_can and self.sysinfo is not None:
+            self.check_can()
+        if self._auto_connect:
+            self.connect()
+
+    def __del__(self):
+        self.close()
+
+    def connect(self, **kwargs):
+        if self.recv_bus is not None and self.send_bus is not None:
+            return True
+        try:
+            bus = can.ThreadSafeBus(
+                channel=self._channel,
+                interface=self._interface,
+                bitrate=self._bitrate,
+            )
+            self.recv_bus = bus
+            self.send_bus = bus
+            self._is_connected = True
+            self._is_stopped = False
+            return True
+        except can.CanError:
+            self.recv_bus = None
+            self.send_bus = None
+            return False
+
+    def close(self):
+        if self.recv_bus is not None:
+            try:
+                self.recv_bus.shutdown()
+                self.recv_bus = None
+                self.send_bus = None
+                self._is_connected = False
+                self._is_stopped = True
+                return self.CAN_STATUS.CLOSE_CAN_BUS_CONNECT_SHUT_DOWN
+            except AttributeError:
+                return self.CAN_STATUS.CLOSE_CAN_BUS_WAS_NOT_PROPERLY_INIT
+            except Exception:
+                return self.CAN_STATUS.CLOSE_SHUTTING_DOWN_CAN_BUS_ERR
+        else:
+            return self.CAN_STATUS.CLOSED_CAN_BUS_NOT_OPEN
+
+    def send(self, msg: Message, timeout=None):
+        if self._get_states(self.send_bus) == self.CAN_STATUS.BUS_STATE_ACTIVE:
+            try:
+                self.send_bus.send(msg, timeout)
+                return True
+            except Exception:
+                return False
+        else:
+            return False
+
+    def recv(self):
+        can_bus_status = self._get_states(self.recv_bus)
+        if can_bus_status == self.CAN_STATUS.BUS_STATE_ACTIVE:
+            try:
+                rx_message = self._read_message()
+                if rx_message is None:
+                    return None
+                if rx_message and self.has_callback():
+                    self._trigger_callback(rx_message)
+                    return rx_message
+                else:
+                    return rx_message
+            except Exception:
+                return None
+        else:
+            return None
+
+    def _read_message(self):
+        return self.recv_bus.recv(self._timeout)
+
+    def _get_states(self, bus=None):
+        if isinstance(bus, can.BusABC):
+            bus_state = bus.state
+        else:
+            bus_state = None
+        if bus_state == can.BusState.ACTIVE:
+            return self.CAN_STATUS.BUS_STATE_ACTIVE
+        elif bus_state == can.BusState.PASSIVE:
+            return self.CAN_STATUS.BUS_STATE_PASSIVE
+        elif bus_state == can.BusState.ERROR:
+            return self.CAN_STATUS.BUS_STATE_ERROR
+        else:
+            return self.CAN_STATUS.BUS_STATE_UNKNOWN
+
+    def check_can(self):
+        if not self.sysinfo.is_exists(self._channel):
+            raise ValueError(f"CAN device {self._channel} does not exist.")
+        if not self.sysinfo.is_up(self._channel):
+            raise RuntimeError(f"CAN device {self._channel} is not available.")
+        actual_bitrate = self.sysinfo.get_bitrate(self._channel)
+        if actual_bitrate is not None and self._bitrate is not None and actual_bitrate != self._bitrate:
+            raise ValueError(
+                f"CAN device {self._channel} bitrate is {actual_bitrate} bps, expected {self._bitrate} bps.")
+
 
 # if __name__ == "__main__":
 #     can_name = "can0"

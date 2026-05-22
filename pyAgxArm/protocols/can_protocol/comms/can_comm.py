@@ -23,7 +23,6 @@ def create_can_comm_config(
     auto_connect: bool = True,
     timeout: float = 1.0,
     receive_own_messages: bool = False,
-    local_loopback: bool = False,
 ):
     return {
         "channel": channel,
@@ -32,11 +31,7 @@ def create_can_comm_config(
         "enable_check_can": enable_check_can,
         "auto_connect": auto_connect,
         "timeout": timeout,
-        # When using SocketCAN, if you create separate send/recv buses, you may
-        # receive frames that you just sent (local loopback). These options allow
-        # controlling that behavior. By default we disable it to avoid "self RX".
         "receive_own_messages": receive_own_messages,
-        "local_loopback": local_loopback,
     }
 
 
@@ -116,7 +111,6 @@ class CanCommLinux(CanCommBase):
         self._auto_connect = self._config.get('auto_connect', False)
         self._timeout = self._config.get('timeout', 1.0)
         self._receive_own_messages = self._config.get("receive_own_messages", False)
-        self._local_loopback = self._config.get("local_loopback", False)
         # 总线状态
         self.recv_bus = None
         self.send_bus = None
@@ -135,51 +129,46 @@ class CanCommLinux(CanCommBase):
 
     def connect(self, **kwargs):
         if self.recv_bus is not None and self.send_bus is not None:
-            # return self.CAN_STATUS.INIT_CAN_BUS_IS_EXIST
             return True
         try:
-            # NOTE: With SocketCAN, if you create separate send/recv buses, you may
-            # receive your own sent frames due to local loopback being enabled by
-            # default. Disable it by default unless explicitly enabled in config.
-            common_kwargs = dict(
+            # Single shared ThreadSafeBus for both send and recv on Linux.
+            # The previous dual-bus pattern + `local_loopback=False` to suppress
+            # cross-socket self-RX silently dropped TX frames on gs_usb/socketcan
+            # (frame never reaches the wire, send() still returns True). With one
+            # bus, `receive_own_messages=False` (python-can default) handles
+            # self-RX, and the kernel's default local-loopback stays intact so TX
+            # actually goes out.
+            kwargs_dict = dict(
                 channel=self._channel,
                 interface=self._interface,
                 bitrate=self._bitrate,
             )
             if self._interface == "socketcan":
-                common_kwargs.update(
-                    dict(
-                        receive_own_messages=self._receive_own_messages,
-                        local_loopback=self._local_loopback,
-                    )
-                )
+                kwargs_dict["receive_own_messages"] = self._receive_own_messages
 
-            self.recv_bus = can.ThreadSafeBus(**common_kwargs)
-            self.send_bus = can.ThreadSafeBus(**common_kwargs)
-            # self.send_bus = self.recv_bus
+            bus = can.ThreadSafeBus(**kwargs_dict)
+            self.recv_bus = bus
+            self.send_bus = bus
             self._is_connected = True
             self._is_stopped = False
-            # return self.CAN_STATUS.INIT_CAN_BUS_OPENED_SUCCESS
             return True
-        except can.CanError as e:
+        except can.CanError:
             self.recv_bus = None
             self.send_bus = None
-            # return self.CAN_STATUS.INIT_CAN_BUS_OPENED_FAILED
             return False
 
     def close(self):
-        if self.recv_bus is not None and self.send_bus is not None:
+        if self.recv_bus is not None:
             try:
-                self.recv_bus.shutdown()  # 关闭 CAN 总线
+                self.recv_bus.shutdown()
                 self.recv_bus = None
-                self.send_bus.shutdown()
                 self.send_bus = None
                 self._is_connected = False
                 self._is_stopped = True
                 return self.CAN_STATUS.CLOSE_CAN_BUS_CONNECT_SHUT_DOWN
             except AttributeError:
                 return self.CAN_STATUS.CLOSE_CAN_BUS_WAS_NOT_PROPERLY_INIT
-            except Exception as e:
+            except Exception:
                 return self.CAN_STATUS.CLOSE_SHUTTING_DOWN_CAN_BUS_ERR
         else:
             return self.CAN_STATUS.CLOSED_CAN_BUS_NOT_OPEN

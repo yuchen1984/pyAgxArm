@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-# -*-coding:utf8-*-
-# can总线读取二次封装
-# 反馈码为100开头，反馈码总长为000000
+# -*- coding: utf-8 -*-
+import errno
 import can
 from can.message import Message
-from enum import IntEnum, auto
 from platform import system
 
 from .core.can_comm_base import CanCommBase
-from .can_sys_utils import CanSystemInfoBase, LinuxSocketCanSystemInfo, WindowsCanSystemInfo
+from .can_sys_utils import CanSystemInfoBase, LinuxSocketCanSystemInfo
 
 
 _IS_WINDOWS = system() == "Windows"
+
+_SUPPORTED_PLATFORMS = {"Linux", "Windows", "Darwin"}
 
 
 def create_can_comm_config(
@@ -37,332 +37,213 @@ def create_can_comm_config(
 
 class CanComm:
     """
-    CanComm 是对平台实现进行分发的选择器，外部永远只用 CanComm。
+    Platform selector for python-can based communication.
     """
-
-    def __init__(self, config: dict, comm_type: str = "can"):
-        pass
 
     def __new__(cls, config: dict, comm_type: str = "can"):
         platform_system = system()
-
-        if platform_system == "Linux" or platform_system == "Darwin":
-            return CanCommLinux(config, comm_type)
-        elif platform_system == "Windows":
-            return CanCommWindows(config, comm_type)
-        else:
-            raise RuntimeError(f"Unsupported platform: {platform_system}")
-
-# config = {
-#     "type": None,
-#     "channel": "can0",
-#     "bustype": "socketcan",
-#     "bitrate": 1000000,
-#     "enable_check_can": false,
-#     "auto_connect": true,
-#     "timeout": 1.0,
-# }
-
-
-class CanCommLinux(CanCommBase):
-    class CAN_STATUS(IntEnum):
-        UNKNOWN = 100001
-        INIT_CAN_BUS_IS_EXIST = auto()
-        INIT_CAN_BUS_OPENED_SUCCESS = auto()
-        INIT_CAN_BUS_OPENED_FAILED = auto()
-        CLOSE_CAN_BUS_CONNECT_SHUT_DOWN = auto()
-        CLOSE_CAN_BUS_WAS_NOT_PROPERLY_INIT = auto()
-        CLOSE_SHUTTING_DOWN_CAN_BUS_ERR = auto()
-        CLOSED_CAN_BUS_NOT_OPEN = auto()
-        READ_CAN_MSG_OK = auto()
-        READ_CAN_MSG_OK_NO_CB = auto()
-        READ_CAN_MSG_TIMEOUT = auto()
-        READ_CAN_MSG_FAILED = auto()
-        SEND_MESSAGE_SUCCESS = auto()
-        SEND_MESSAGE_FAILED = auto()
-        SEND_CAN_BUS_NOT_OK = auto()
-        BUS_STATE_ACTIVE = auto()
-        BUS_STATE_PASSIVE = auto()
-        BUS_STATE_ERROR = auto()
-        BUS_STATE_UNKNOWN = auto()
-
-        def __str__(self):
-            return f"{self.name} ({self.value})"
-
-        def __repr__(self):
-            return f"{self.name}: {self.value}"
-
-    def __init__(self,
-                 config: dict,
-                 comm_type: str = "can") -> None:
-        super().__init__()
-        # 初始化配置
-        self._config = config.copy()
-        self._comm_type = comm_type
-        self._type = self._comm_type
-        self._channel = self._config['channel']
-        self._interface = (
-            self._config['interface']
-            if 'interface' in self._config
-            else self._config.get('bustype', 'socketcan')
-        )
-        self._bitrate = self._config.get('bitrate', 1000000)
-        self._enable_check_can = self._config.get('enable_check_can', False)
-        self._auto_connect = self._config.get('auto_connect', False)
-        self._timeout = self._config.get('timeout', 1.0)
-        self._receive_own_messages = self._config.get("receive_own_messages", False)
-        # 总线状态
-        self.recv_bus = None
-        self.send_bus = None
-        self._is_connected = False
-        self._is_stopped = False
-        self.sysinfo: CanSystemInfoBase = None
-        if self._interface == "socketcan":
-            self.sysinfo = LinuxSocketCanSystemInfo
-        if self._enable_check_can and self.sysinfo is not None:
-            self.check_can()
-        if (self._auto_connect):
-            self.connect()
-
-    def __del__(self):
-        self.close()
-
-    def connect(self, **kwargs):
-        if self.recv_bus is not None and self.send_bus is not None:
-            return True
-        try:
-            # Single shared ThreadSafeBus for both send and recv on Linux.
-            # The previous dual-bus pattern + `local_loopback=False` to suppress
-            # cross-socket self-RX silently dropped TX frames on gs_usb/socketcan
-            # (frame never reaches the wire, send() still returns True). With one
-            # bus, `receive_own_messages=False` (python-can default) handles
-            # self-RX, and the kernel's default local-loopback stays intact so TX
-            # actually goes out.
-            kwargs_dict = dict(
-                channel=self._channel,
-                interface=self._interface,
-                bitrate=self._bitrate,
+        if platform_system not in _SUPPORTED_PLATFORMS:
+            supported_text = ", ".join(sorted(_SUPPORTED_PLATFORMS))
+            raise RuntimeError(
+                "Unsupported platform: %s. " % platform_system +
+                "Supported platforms: %s." % supported_text
             )
-            if self._interface == "socketcan":
-                kwargs_dict["receive_own_messages"] = self._receive_own_messages
+        return CanCommImpl(config, comm_type)
 
-            bus = can.ThreadSafeBus(**kwargs_dict)
-            self.recv_bus = bus
-            self.send_bus = bus
-            self._is_connected = True
-            self._is_stopped = False
-            return True
-        except can.CanError:
-            self.recv_bus = None
-            self.send_bus = None
-            return False
 
-    def close(self):
-        if self.recv_bus is not None:
-            try:
-                self.recv_bus.shutdown()
-                self.recv_bus = None
-                self.send_bus = None
-                self._is_connected = False
-                self._is_stopped = True
-                return self.CAN_STATUS.CLOSE_CAN_BUS_CONNECT_SHUT_DOWN
-            except AttributeError:
-                return self.CAN_STATUS.CLOSE_CAN_BUS_WAS_NOT_PROPERLY_INIT
-            except Exception:
-                return self.CAN_STATUS.CLOSE_SHUTTING_DOWN_CAN_BUS_ERR
-        else:
-            return self.CAN_STATUS.CLOSED_CAN_BUS_NOT_OPEN
-
-    def send(self, msg: Message, timeout=None):
-        if (self._get_states(self.send_bus) == self.CAN_STATUS.BUS_STATE_ACTIVE):
-            try:
-                self.send_bus.send(msg, timeout)
-                # return self.CAN_STATUS.SEND_MESSAGE_SUCCESS
-                return True
-            # except can.CanError:
-            #     return self.CAN_STATUS.SEND_MESSAGE_FAILED
-            except Exception as e:
-                # return self.CAN_STATUS.SEND_MESSAGE_FAILED
-                return False
-        else:
-            # return self.CAN_STATUS.SEND_CAN_BUS_NOT_OK
-            return False
-
-    def recv(self):
-        can_bus_status = self._get_states(self.recv_bus)
-        if (can_bus_status == self.CAN_STATUS.BUS_STATE_ACTIVE):
-            try:
-                rx_message = self._read_message()
-                if rx_message is None:
-                    return None
-                if rx_message and self.has_callback():
-                    self._trigger_callback(rx_message)  # 回调函数处理接收的原始数据
-                    return rx_message
-                else:
-                    return rx_message
-            except Exception as e:
-                return None
-        else:
-            return None
-
-    def _read_message(self):
-        return self.recv_bus.recv(self._timeout)
-
-    def _get_states(self, bus=None):
-        if isinstance(bus, can.BusABC):
-            bus_state = bus.state
-        else:
-            bus_state = None
-        if bus_state == can.BusState.ACTIVE:
-            return self.CAN_STATUS.BUS_STATE_ACTIVE
-        elif bus_state == can.BusState.PASSIVE:
-            return self.CAN_STATUS.BUS_STATE_PASSIVE
-        elif bus_state == can.BusState.ERROR:
-            return self.CAN_STATUS.BUS_STATE_ERROR
-        else:
-            return self.CAN_STATUS.BUS_STATE_UNKNOWN
-
-    def check_can(self):
-        # 检查 CAN 端口是否存在
-        if not self.sysinfo.is_exists(self._channel):
-            raise ValueError(f"CAN socket {self._channel} does not exist.")
-        # 检查 CAN 端口是否 UP
-        if not self.sysinfo.is_up(self._channel):
-            raise RuntimeError(f"CAN port {self._channel} is not UP.")
-        # 检查 CAN 端口的比特率
-        actual_bitrate = self.sysinfo.get_bitrate(self._channel)
-        if self._bitrate is not None and not (actual_bitrate == self._bitrate):
-            raise ValueError(
-                f"CAN port {self._channel} bitrate is {actual_bitrate} bps, expected {self._bitrate} bps.")
-
-class CanCommWindows(CanCommBase):
-    """CAN communication for Windows via python-can (gs_usb, pcan, slcan, kvaser, etc.).
-
-    Unlike CanCommLinux, this uses a **single** ThreadSafeBus for both send and
-    recv.  The dual-bus pattern in CanCommLinux exists only to work around
-    SocketCAN's local loopback; non-SocketCAN interfaces do not have this issue,
-    and opening two USB handles to the same device would likely conflict.
-    """
-
-    CAN_STATUS = CanCommLinux.CAN_STATUS
-
+class CanCommImpl(CanCommBase):
     def __init__(self, config: dict, comm_type: str = "can") -> None:
         super().__init__()
-        self._config = config.copy()
-        self._comm_type = comm_type
-        self._type = self._comm_type
-        self._channel = self._config['channel']
-        self._interface = (
-            self._config['interface']
-            if 'interface' in self._config
-            else self._config.get('bustype', 'gs_usb')
-        )
-        self._bitrate = self._config.get('bitrate', 1000000)
-        self._enable_check_can = self._config.get('enable_check_can', False)
-        self._auto_connect = self._config.get('auto_connect', False)
-        self._timeout = self._config.get('timeout', 1.0)
         self.recv_bus = None
         self.send_bus = None
+        self.sysinfo: CanSystemInfoBase = None
+        self.last_error = None
+        self._config = config.copy()
+        self._type = comm_type
+        self._channel = self._config["channel"]
+        self._interface = (
+            self._config["interface"]
+            if "interface" in self._config
+            else self._config.get("bustype", "socketcan")
+        )
+        self._bitrate = self._config.get("bitrate", 1000000)
+        self._enable_check_can = self._config.get("enable_check_can", False)
+        self._auto_connect = self._config.get("auto_connect", False)
+        self._timeout = self._config.get("timeout", 1.0)
+        self._receive_own_messages = self._config.get("receive_own_messages", False)
         self._is_connected = False
         self._is_stopped = False
-        self.sysinfo: CanSystemInfoBase = WindowsCanSystemInfo
+        if self._interface == "socketcan":
+            self.sysinfo = LinuxSocketCanSystemInfo
         if self._enable_check_can and self.sysinfo is not None:
             self.check_can()
         if self._auto_connect:
             self.connect()
 
     def __del__(self):
-        self.close()
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def _classify_can_error(self, exc: Exception):
+        """
+        Classify recoverable CAN exceptions only.
+
+        Returns
+        -------
+        - errno.ENETDOWN: interface is down (recoverable warning path).
+        - errno.ENOBUFS: tx queue/buffer full (recoverable warning path).
+        - None: unknown/hard-disconnect/unclassified error (caller should raise).
+
+        Notes
+        -----
+        - Classification priority:
+          1) CanOperationError.error_code
+          2) OSError.errno in exception chain
+          3) conservative text fallback for known socketcan messages
+        - Only known recoverable categories are classified here.
+          Hard disconnects (e.g. ENODEV/no such device) are intentionally not
+          downgraded and will be raised by caller.
+        """
+        def _map_known_errno(eno):
+            if eno in (errno.ENETDOWN, errno.ENOBUFS):
+                return eno
+            return None
+
+        candidates = [exc, getattr(exc, "__cause__", None), getattr(exc, "__context__", None)]
+
+        # 1) Prefer structured python-can error code.
+        for err in candidates:
+            if err is None:
+                continue
+            if isinstance(err, can.CanOperationError):
+                mapped = _map_known_errno(getattr(err, "error_code", None))
+                if mapped is not None:
+                    return mapped
+
+        # 2) Fall back to OS errno from exception chain.
+        for err in candidates:
+            if err is None:
+                continue
+            if isinstance(err, OSError):
+                mapped = _map_known_errno(getattr(err, "errno", None))
+                if mapped is not None:
+                    return mapped
+
+        # 3) Conservative text fallback.
+        for err in candidates:
+            if err is None:
+                continue
+            err_text = str(err).lower()
+            if (
+                "no buffer space available" in err_text or
+                "transmit buffer full" in err_text
+            ):
+                return errno.ENOBUFS
+            if "network is down" in err_text:
+                return errno.ENETDOWN
+        return None
 
     def connect(self, **kwargs):
         if self.recv_bus is not None and self.send_bus is not None:
-            return True
+            return
+
+        # Single shared ThreadSafeBus for both send and recv. The previous
+        # dual-bus + `local_loopback=False` pattern silently dropped TX frames
+        # on gs_usb/socketcan (frame never reached the wire, send() still
+        # returned True). One bus with `receive_own_messages=False`
+        # (python-can default) handles self-RX, and the kernel's default
+        # local-loopback stays intact so TX actually goes out.
+        kwargs_dict = dict(
+            channel=self._channel,
+            interface=self._interface,
+            bitrate=self._bitrate,
+        )
+        if self._interface == "socketcan":
+            kwargs_dict["receive_own_messages"] = self._receive_own_messages
+
         try:
-            bus = can.ThreadSafeBus(
-                channel=self._channel,
-                interface=self._interface,
-                bitrate=self._bitrate,
-            )
-            self.recv_bus = bus
-            self.send_bus = bus
+            self.recv_bus = can.ThreadSafeBus(**kwargs_dict)
+            self.send_bus = self.recv_bus
             self._is_connected = True
             self._is_stopped = False
-            return True
-        except can.CanError:
-            self.recv_bus = None
-            self.send_bus = None
-            return False
+            self.last_error = None
+        except Exception as exc:
+            self.last_error = exc
+            self.close()
+            raise can.CanInitializationError(
+                "Failed to open CAN bus "
+                "(interface='%s', channel='%s', bitrate=%s)."
+                % (self._interface, self._channel, self._bitrate)
+            )
 
     def close(self):
-        if self.recv_bus is not None:
-            try:
-                self.recv_bus.shutdown()
-                self.recv_bus = None
-                self.send_bus = None
-                self._is_connected = False
-                self._is_stopped = True
-                return self.CAN_STATUS.CLOSE_CAN_BUS_CONNECT_SHUT_DOWN
-            except AttributeError:
-                return self.CAN_STATUS.CLOSE_CAN_BUS_WAS_NOT_PROPERLY_INIT
-            except Exception:
-                return self.CAN_STATUS.CLOSE_SHUTTING_DOWN_CAN_BUS_ERR
-        else:
-            return self.CAN_STATUS.CLOSED_CAN_BUS_NOT_OPEN
+        try:
+            self.recv_bus.shutdown()
+        except Exception:
+            pass
+
+        try:
+            self.send_bus.shutdown()
+        except Exception:
+            pass
+
+        self.recv_bus = None
+        self.send_bus = None
+        self._is_connected = False
+        self._is_stopped = True
 
     def send(self, msg: Message, timeout=None):
-        if self._get_states(self.send_bus) == self.CAN_STATUS.BUS_STATE_ACTIVE:
-            try:
-                self.send_bus.send(msg, timeout)
-                return True
-            except Exception:
-                return False
-        else:
-            return False
+        if self.send_bus is None:
+            self.close()
+            raise RuntimeError("CAN bus is not connected.")
+
+        try:
+            self.send_bus.send(msg, timeout)
+            self.last_error = None
+        except Exception as exc:
+            self.last_error = exc
+            err_kind = self._classify_can_error(exc)
+            if err_kind in (errno.ENOBUFS, errno.ENETDOWN):
+                return
+            self.close()
+            raise self.last_error
 
     def recv(self):
-        can_bus_status = self._get_states(self.recv_bus)
-        if can_bus_status == self.CAN_STATUS.BUS_STATE_ACTIVE:
-            try:
-                rx_message = self._read_message()
-                if rx_message is None:
-                    return None
-                if rx_message and self.has_callback():
-                    self._trigger_callback(rx_message)
-                    return rx_message
-                else:
-                    return rx_message
-            except Exception:
-                return None
-        else:
-            return None
+        if self.recv_bus is None:
+            self.close()
+            raise RuntimeError("CAN bus is not connected.")
 
-    def _read_message(self):
-        return self.recv_bus.recv(self._timeout)
-
-    def _get_states(self, bus=None):
-        if isinstance(bus, can.BusABC):
-            bus_state = bus.state
-        else:
-            bus_state = None
-        if bus_state == can.BusState.ACTIVE:
-            return self.CAN_STATUS.BUS_STATE_ACTIVE
-        elif bus_state == can.BusState.PASSIVE:
-            return self.CAN_STATUS.BUS_STATE_PASSIVE
-        elif bus_state == can.BusState.ERROR:
-            return self.CAN_STATUS.BUS_STATE_ERROR
-        else:
-            return self.CAN_STATUS.BUS_STATE_UNKNOWN
+        try:
+            msg = self.recv_bus.recv(self._timeout)
+            if msg is not None:
+                if not msg.is_error_frame:
+                    self.last_error = None
+                    self._trigger_callback(msg)
+                    return msg
+        except Exception as exc:
+            self.last_error = exc
+            err_kind = self._classify_can_error(exc)
+            if err_kind in (errno.ENOBUFS, errno.ENETDOWN):
+                return
+            self.close()
+            raise self.last_error
 
     def check_can(self):
+        self.last_error = None
         if not self.sysinfo.is_exists(self._channel):
-            raise ValueError(f"CAN device {self._channel} does not exist.")
+            self.last_error = ValueError("Device '%s' does not exist." % self._channel)
+            raise self.last_error
         if not self.sysinfo.is_up(self._channel):
-            raise RuntimeError(f"CAN device {self._channel} is not available.")
+            print("[WARN] Device is DOWN.")
         actual_bitrate = self.sysinfo.get_bitrate(self._channel)
-        if actual_bitrate is not None and self._bitrate is not None and actual_bitrate != self._bitrate:
-            raise ValueError(
-                f"CAN device {self._channel} bitrate is {actual_bitrate} bps, expected {self._bitrate} bps.")
-
-
-# if __name__ == "__main__":
-#     can_name = "can0"
+        if (
+            self._bitrate is not None
+            and actual_bitrate is not None
+            and actual_bitrate != self._bitrate
+        ):
+            print(
+                "[WARN] CAN port %s bitrate is %s bps, expected %s bps."
+                % (self._channel, actual_bitrate, self._bitrate)
+            )

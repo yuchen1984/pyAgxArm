@@ -10,13 +10,19 @@ from ....msgs.core.msg_abstract import MessageAbstract
 from ...piper.default.parser import Codec as PiperCodec
 from ...piper.default.parser import Parser as PiperParser
 from ....msgs.nero.default import (
+    ArmMsgModeCtrl,
     ArmMsgFeedbackJointStates7,
     ArmMsgJointCtrl7,
     ArmMsgJointMitCtrl7,
+    ArmMsgFeedbackHighSpd1,
+    ArmMsgFeedbackHighSpd2,
+    ArmMsgFeedbackHighSpd3,
+    ArmMsgFeedbackHighSpd4,
+    ArmMsgFeedbackHighSpd5,
+    ArmMsgFeedbackHighSpd6,
     ArmMsgFeedbackHighSpd7,
     ArmMsgFeedbackLowSpd7,
     ArmMsgFeedbackStatus,
-    ArmMsgModeCtrl,
     ArmMsgFeedbackLeaderJointStates1,
     ArmMsgFeedbackLeaderJointStates2,
     ArmMsgFeedbackLeaderJointStates3,
@@ -24,6 +30,10 @@ from ....msgs.nero.default import (
     ArmMsgFeedbackLeaderJointStates5,
     ArmMsgFeedbackLeaderJointStates6,
     ArmMsgFeedbackLeaderJointStates7,
+    ArmMsgFeedbackFirmware,
+    ArmMsgFeedbackAllCurrentMotorAngleLimitMaxSpd,
+    ArmMsgFeedbackCrashProtectionRating,
+    ArmMsgFeedbackAllCurrentMotorMaxAccLimit,
 )
 from ...core.protocol_parser_abstract import DriverAPIOptions, DriverAPIProtoAdapter
 from ....msgs.core import StrStruct
@@ -81,6 +91,24 @@ class Codec(PiperCodec):
         def decoder(m: AttributeBase, d: bytearray) -> None:
             setattr(m, f"joint_{index}", nc.from_bytes_to_float(d))
         return decoder
+    
+    def decode_47C_motor_max_acc_limit(
+        self, m: ArmMsgFeedbackAllCurrentMotorMaxAccLimit, d: bytearray
+    ) -> None:
+        m.joint_index = nc.ConvertToNegative_8bit(nc.ConvertBytesToInt(d, 0, 1), False)
+        # Robustness: ignore corrupted/out-of-range joint index instead of crashing.
+        if not (1 <= m.joint_index <= len(m.joints)):
+            return
+        m.joints[m.joint_index - 1].max_joint_acc = (
+            nc.ConvertToNegative_16bit(nc.ConvertBytesToInt(d, 1, 3), False) * 1e-3
+        )
+
+    def decode_4AF_firmware_info(self, m: ArmMsgFeedbackFirmware, d: bytearray) -> None:
+        if len(d) != 8 or d == bytearray(
+            [0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+        ):
+            return
+        m.data_seg = d
 
     def encode_151_mode_ctrl(self, msg: ArmMsgModeCtrl):
         d = super().encode_151_mode_ctrl(msg)
@@ -99,12 +127,22 @@ class Parser(PiperParser):
         **PiperParser._MSG_JointMitCtrlByIndex,
         7: ArmMsgJointMitCtrl7,
     }
-    
+
     if TYPE_CHECKING:
         arm_status: Optional[MessageAbstract[ArmMsgFeedbackStatus]]
         joint_7: Optional[MessageAbstract[ArmMsgFeedbackJointStates7]]
         motor_state_7: Optional[MessageAbstract[ArmMsgFeedbackHighSpd7]]
         driver_state_7: Optional[MessageAbstract[ArmMsgFeedbackLowSpd7]]
+
+        motor_angle_limit_max_spd: Optional[
+            MessageAbstract[ArmMsgFeedbackAllCurrentMotorAngleLimitMaxSpd]
+        ]
+        crash_protection_rating: Optional[
+            MessageAbstract[ArmMsgFeedbackCrashProtectionRating]
+        ]
+        motor_max_acc_limit: Optional[
+            MessageAbstract[ArmMsgFeedbackAllCurrentMotorMaxAccLimit]
+        ]
 
         leader_joint_1: Optional[MessageAbstract[ArmMsgFeedbackLeaderJointStates1]]
         leader_joint_2: Optional[MessageAbstract[ArmMsgFeedbackLeaderJointStates2]]
@@ -125,14 +163,51 @@ class Parser(PiperParser):
         rx = super()._build_rx_map()
 
         # Nero 精简协议：移除Nero不支持的接收映射
-        for can_id in (0x155, 0x156, 0x157, 0x473,
-                       0x476, 0x478, 0x47B, 0x47C,
-                       0x4AF,):
+        for can_id in (0x155, 0x156, 0x157,
+                       0x181, 0x182, 0x183,
+                       0x184, 0x185, 0x186,
+                       0x187, 0x476,
+                       ):
             rx.pop(can_id, None)
 
         # Nero 增量：第 7 轴相关 CAN-ID
         rx.update(
             {
+                0x47B: (
+                    "crash_protection_rating",
+                    ArmMsgFeedbackCrashProtectionRating,
+                    self._codec.decode_47B_crash_protection_rating,
+                ),
+                0x251: (
+                    "motor_state_1",
+                    ArmMsgFeedbackHighSpd1,
+                    self._codec.decode_high_spd
+                ),
+                0x252: (
+                    "motor_state_2",
+                    ArmMsgFeedbackHighSpd2,
+                    self._codec.decode_high_spd
+                ),
+                0x253: (
+                    "motor_state_3",
+                    ArmMsgFeedbackHighSpd3,
+                    self._codec.decode_high_spd
+                ),
+                0x254: (
+                    "motor_state_4",
+                    ArmMsgFeedbackHighSpd4,
+                    self._codec.decode_high_spd
+                ),
+                0x255: (
+                    "motor_state_5",
+                    ArmMsgFeedbackHighSpd5,
+                    self._codec.decode_high_spd
+                ),
+                0x256: (
+                    "motor_state_6",
+                    ArmMsgFeedbackHighSpd6,
+                    self._codec.decode_high_spd
+                ),
                 0x257: (
                     "motor_state_7",
                     ArmMsgFeedbackHighSpd7,
@@ -148,12 +223,30 @@ class Parser(PiperParser):
                     ArmMsgFeedbackJointStates7,
                     self._codec.decode_2A9_joint_7
                 ),
-
-                # 覆盖具有差异的消息
                 0x2A1: (
                     "arm_status",
                     ArmMsgFeedbackStatus,
                     self._codec.decode_2A1_status
+                ),
+                0x473: (
+                    "motor_angle_limit_max_spd",
+                    ArmMsgFeedbackAllCurrentMotorAngleLimitMaxSpd,
+                    self._codec.decode_473_motor_angle_limit_max_spd
+                ),
+                0x47B: (
+                    "crash_protection_rating",
+                    ArmMsgFeedbackCrashProtectionRating,
+                    self._codec.decode_47B_crash_protection_rating
+                ),
+                0x47C: (
+                    "motor_max_acc_limit",
+                    ArmMsgFeedbackAllCurrentMotorMaxAccLimit,
+                    self._codec.decode_47C_motor_max_acc_limit
+                ),
+                0x4AF: (
+                    "firmware_info",
+                    ArmMsgFeedbackFirmware,
+                    self._codec.decode_4AF_firmware_info
                 ),
 
                 # Leader arm joint messages
@@ -200,9 +293,10 @@ class Parser(PiperParser):
         tx = super()._build_tx_map()
 
         # Nero 精简协议：移除Nero不支持的发送映射
-        remove_can_ids = {0x191, 0x472,
-                          0x474, 0x475, 0x477,
-                          0x479, 0x47A, 0x4AF,}
+        remove_can_ids = {0x191, 0x181, 0x182,
+                          0x183, 0x184, 0x185,
+                          0x186, 0x187,
+                        }
         for msg_type, (can_id, _enc) in list(tx.items()):
             if can_id in remove_can_ids:
                 tx.pop(msg_type, None)

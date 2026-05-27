@@ -8,8 +8,9 @@ from ....msgs.core import MessageAbstract
 from ......utiles.numeric_codec import (
     NumericCodec as nc,
     RAD2DEG,
+    DEG2RAD,
 )
-from ......utiles.vaildator import Validator
+from ......utiles.validator import Validator
 from ....msgs.piper.default import (
     ArmMsgModeCtrl,
     ArmMsgFeedbackJointStates,
@@ -21,6 +22,7 @@ from ....msgs.piper.default import (
     ArmMsgFeedbackCurrentMotorAngleLimitMaxSpd,
     ArmMsgFeedbackCurrentMotorMaxAccLimit,
     ArmMsgFeedbackCurrentEndVelAccParam,
+    ArmMsgFeedbackCPVResponse,
     ArmMsgMotorEnableDisableConfig,
     ArmMsgReqFirmware,
     ArmMsgSearchMotorMaxAngleSpdAccLimit,
@@ -29,6 +31,7 @@ from ....msgs.piper.default import (
     ArmMsgParamEnquiryAndConfig,
     ArmMsgEndVelAccParamConfig,
     ArmMsgCrashProtectionRatingConfig,
+    ArmMsgJointAssistanceRatingConfig,
     ArmMsgMotionCtrl,
     ArmMsgLeaderArmMoveToHome,
     ArmMsgLeaderFollowerModeConfig,
@@ -84,6 +87,7 @@ class Driver(ArmDriverAbstract):
     _MSG_MotorAngleLimitMaxSpdSet = ArmMsgMotorAngleLimitMaxSpdSet
     _MSG_EndVelAccParamConfig = ArmMsgEndVelAccParamConfig
     _MSG_CrashProtectionRatingConfig = ArmMsgCrashProtectionRatingConfig
+    _MSG_JointAssistanceRatingConfig = ArmMsgJointAssistanceRatingConfig
 
     def __init__(self, config: dict):
         super().__init__(config)
@@ -93,6 +97,13 @@ class Driver(ArmDriverAbstract):
     def _set_mode(self) -> None:
         """Send cached mode message (`self._msg_mode`) to the controller."""
         self._send_msg(self._msg_mode)
+
+    def _maybe_set_motion_mode(
+        self, motion_mode: Literal['p', 'j', 'l', 'c', 'mit', 'js', 'cpv']
+    ) -> None:
+        """Set motion mode only when auto mode-setting is enabled."""
+        if self._auto_set_motion_mode_enabled:
+            self.set_motion_mode(motion_mode)
 
     def _deal_move_p_msgs(self, pose: List[float]):
         """Get pose control messages."""
@@ -125,19 +136,35 @@ class Driver(ArmDriverAbstract):
 
     def _deal_move_j_msgs(self, joints: List[float]):
         """Get joint control messages."""
-        joints = Validator.clamp_joints(
-            joints,
-            length=self._JOINT_NUMS,
-            joints_limit=list(
-                self._config.get(
-                    "joint_limits", {}
-                ).values()
+        if self._joint_limits_enabled:
+            joints = Validator.clamp_joints(
+                joints,
+                length=self._JOINT_NUMS,
+                joints_limit=list(
+                    self._config.get(
+                        "joint_limits", {}
+                    ).values()
+                )
             )
-        )
+        else:
+            joints = Validator.clamp_joints(
+                joints,
+                length=self._JOINT_NUMS
+            )
 
         # Convert user inputs to protocol fields.
         joints_mdeg = [round(j * RAD2DEG * 1e3) for j in joints]
         return self._parser._make_joint_ctrl_msgs(joints_mdeg)
+
+    def _mit_position_limits(self, joint_index: int):
+        if not self._joint_limits_enabled:
+            return -12.5, 12.5
+        limits = self._config.get(
+            "joint_limits", {}
+        ).get(f"joint{joint_index}", None)
+        if limits is not None:
+            return limits[0], limits[1]
+        return -12.5, 12.5
 
     def _all_joints_bool(self, fn: Callable[[int], bool]) -> bool:
         """Apply a bool-returning function to all joints and AND results."""
@@ -803,7 +830,16 @@ class Driver(ArmDriverAbstract):
             send_disable_msg(joint_index)
             return not self.get_joint_enable_status(joint_index=joint_index)
 
-    # -------------------- Reset and Emergency Stop --------------------
+    # -------------------- Emergency Stop and Reset --------------------
+
+    def electronic_emergency_stop(self):
+        """Trigger a damped emergency stop.
+
+        Initiates a controlled emergency stop by applying damping to all joints
+        and allowing rapid deceleration without mechanical shock.
+        """
+        msg = ArmMsgMotionCtrl(1)
+        self._send_msg(msg)
 
     def reset(self):
         """Reset motion controller state.
@@ -816,15 +852,6 @@ class Driver(ArmDriverAbstract):
         >>> robot.reset()
         """
         msg = ArmMsgMotionCtrl(2)
-        self._send_msg(msg)
-
-    def electronic_emergency_stop(self):
-        """Trigger a damped emergency stop.
-
-        Initiates a controlled emergency stop by applying damping to all joints
-        and allowing rapid deceleration without mechanical shock.
-        """
-        msg = ArmMsgMotionCtrl(1)
         self._send_msg(msg)
 
     # -------------------------- Set --------------------------
@@ -892,25 +919,26 @@ class Driver(ArmDriverAbstract):
 
     def set_motion_mode(
         self,
-        motion_mode: Literal['p', 'j', 'l', 'c', 'mit', 'js'] = 'p'
+        motion_mode: Literal['p', 'j', 'l', 'c', 'mit', 'js', 'cpv'] = 'p'
     ):
         """Set movement mode and MIT mode.
 
         Parameters
         ----------
-        `motion_mode`: Literal['p', 'j', 'l', 'c', 'mit', 'js']
+        `motion_mode`: Literal['p', 'j', 'l', 'c', 'mit', 'js', 'cpv']
         - `OPTIONS.MOTION_MODE.P`: move p
         - `OPTIONS.MOTION_MODE.J`: move j
         - `OPTIONS.MOTION_MODE.L`: move l
         - `OPTIONS.MOTION_MODE.C`: move c
         - `OPTIONS.MOTION_MODE.MIT`: move mit (MIT)
         - `OPTIONS.MOTION_MODE.JS`: move js (MIT)
+        - `OPTIONS.MOTION_MODE.CPV`: move cpv (CPV)
 
         Raises
         ------
         ValueError
             If `motion_mode` is not in
-            ['p', 'j', 'l', 'c', 'mit', 'js'].
+            ['p', 'j', 'l', 'c', 'mit', 'js', 'cpv'].
 
         Examples
         --------
@@ -959,7 +987,7 @@ class Driver(ArmDriverAbstract):
         msgs = self._deal_move_p_msgs(pose)
 
         # Set motion mode and send commands
-        self.set_motion_mode('p')
+        self._maybe_set_motion_mode('p')
         self._send_msgs(msgs)
 
     def move_j(self, joints: List[float]):
@@ -986,7 +1014,7 @@ class Driver(ArmDriverAbstract):
         msgs = self._deal_move_j_msgs(joints)
 
         # Set motion mode and send commands
-        self.set_motion_mode('j')
+        self._maybe_set_motion_mode('j')
         self._send_msgs(msgs)
 
     def move_js(self, joints: List[float]):
@@ -1029,7 +1057,7 @@ class Driver(ArmDriverAbstract):
         msgs = self._deal_move_j_msgs(joints)
 
         # Set motion mode and send commands
-        self.set_motion_mode('js')
+        self._maybe_set_motion_mode('js')
         self._send_msgs(msgs)
 
     def move_l(self, pose: List[float]):
@@ -1063,7 +1091,7 @@ class Driver(ArmDriverAbstract):
         msgs = self._deal_move_p_msgs(pose)
 
         # Set motion mode and send commands
-        self.set_motion_mode('l')
+        self._maybe_set_motion_mode('l')
         self._send_msgs(msgs)
 
     def move_c(
@@ -1111,7 +1139,7 @@ class Driver(ArmDriverAbstract):
         msgs.append(self._parser._make_circular_coord_num_update_msg(0x03))
 
         # Set motion mode and send commands
-        self.set_motion_mode('c')
+        self._maybe_set_motion_mode('c')
         self._send_msgs(msgs)
 
     def move_mit(
@@ -1157,9 +1185,11 @@ class Driver(ArmDriverAbstract):
             (Numerical precision: 2.442002442002442e-3)
 
         `t_ff`: float, optional
-        - Feed-forward torque reference (unit: N·m). Range: [-8.0, 8.0].
-          Default is
-            0.0. (Numerical precision: 6.274509803921569e-2 N·m)
+        - Feed-forward torque reference (unit: N·m). Default is 0.0.
+          Joint 1-3: Range [-32.0, 32.0].
+            (Numerical precision: 2.509803921568627e-1 N·m)
+          Joint 4-6: Range [-8.0, 8.0].
+            (Numerical precision: 6.274509803921569e-2 N·m)
 
         Raises
         ------
@@ -1197,16 +1227,7 @@ class Driver(ArmDriverAbstract):
             raise ValueError(
                 f"Joint index should be {self._JOINT_INDEX_LIST[:-1]}")
 
-        limits = self._config.get(
-            "joint_limits", {}
-        ).get(f"joint{joint_index}", None)
-
-        if limits is not None:
-            lower_limit = limits[0]
-            upper_limit = limits[1]
-        else:
-            lower_limit = -12.5
-            upper_limit = 12.5
+        lower_limit, upper_limit = self._mit_position_limits(joint_index)
         
         if not Validator.is_within_limit(p_des, lower_limit, upper_limit):
             print(
@@ -1235,13 +1256,23 @@ class Driver(ArmDriverAbstract):
                 f"joint {joint_index} limits [-5.0, 5.0]. "
             )
             kd = Validator.clamp(kd, -5.0, 5.0)
-        
-        if not Validator.is_within_limit(t_ff, -8.0, 8.0):
+
+        if joint_index in (1, 2, 3):
+            t_ff_min = -32.0
+            t_ff_max = 32.0
+        else:
+            t_ff_min = -8.0
+            t_ff_max = 8.0
+
+        if not Validator.is_within_limit(t_ff, t_ff_min, t_ff_max):
             print(
                 f"Warning: Feed-forward torque {t_ff} N·m is outside "
-                f"joint {joint_index} limits [-8.0, 8.0]. "
+                f"joint {joint_index} limits [{t_ff_min}, {t_ff_max}]. "
             )
-            t_ff = Validator.clamp(t_ff, -8.0, 8.0)
+            t_ff = Validator.clamp(t_ff, t_ff_min, t_ff_max)
+        
+        if joint_index in (1, 2, 3):
+            t_ff *= 0.25
 
         p_des = nc.FloatToUint(p_des, -12.5, 12.5, 16)
         v_des = nc.FloatToUint(v_des, -45.0, 45.0, 12)
@@ -1259,7 +1290,7 @@ class Driver(ArmDriverAbstract):
         )
 
         # Set motion mode and send commands
-        self.set_motion_mode('mit')
+        self._maybe_set_motion_mode('mit')
         self._send_msg(msg)
 
     # -------------------------- Leader-Follower --------------------------
@@ -1304,6 +1335,19 @@ class Driver(ArmDriverAbstract):
           to restore the leader arm to the zero force drag mode.
         """
         msg = ArmMsgLeaderArmMoveToHome(mode=1)
+        self._send_msg(msg)
+
+    def move_leader_follower_to_home(self):
+        """Move both leader and follower arms to the home position together.
+
+        Notes
+        -----
+        - This function will send a message to the controller to move both the
+          leader and follower arms to the home position together.
+        - After calling this function, you must call `restore_leader_drag_mode`
+          to restore the leader-follower arm mode (zero force drag for leader).
+        """
+        msg = ArmMsgLeaderArmMoveToHome(mode=2)
         self._send_msg(msg)
 
     def restore_leader_drag_mode(self):
@@ -1686,6 +1730,62 @@ class Driver(ArmDriverAbstract):
             stamp_attr="crash_protection_rating",
         )
 
+    def get_joint_assistance_rating(
+        self, timeout: float = 1.0, min_interval: float = 1.0
+    ):
+        """Get the joint assistance rating.
+
+        Parameters
+        ----------
+        `timeout`: float, optional
+        - Timeout in seconds (see `Driver` docstring: Common conventions -> `timeout`).
+        - Default is 1.0.
+
+        `min_interval`: float, optional
+        - Minimum interval in seconds between two consecutive requests.
+        - Default is 1.0.
+
+        Returns
+        -------
+        MessageAbstract[list[int]] | None
+            The joint assistance rating of all joints.
+            If the rating is not available, return None.
+        """
+        def request() -> None:
+            self._send_msg(self._MSG_ParamEnquiryAndConfig(param_enquiry=0x05))
+
+        def is_ready() -> bool:
+            return (
+                getattr(self._parser, "joint_assistance_rating", None) is not None
+                and self._parser.joint_assistance_rating.msg.joint_1 is not None
+            )
+
+        def get_value() -> MessageAbstract[List[int]]:
+            self._parser.joint_assistance_rating.hz = self._ctx.fps.get_fps(
+                self._parser.joint_assistance_rating.msg_type
+            )
+            temp: MessageAbstract[List[int]] = copy.deepcopy(
+                self._parser.joint_assistance_rating
+            )
+            temp.msg = [
+                getattr(temp.msg, f"joint_{i}")
+                for i in range(1, self._JOINT_NUMS + 1)
+            ]
+            return temp
+
+        def clear() -> None:
+            self._parser.joint_assistance_rating.msg.clear()
+
+        return self._ctx._request_and_get(
+            request=request,
+            is_ready=is_ready,
+            get_value=get_value,
+            clear=clear,
+            timeout=timeout,
+            min_interval=min_interval,
+            stamp_attr="joint_assistance_rating",
+        )
+
     def calibrate_joint(
         self,
         joint_index: Literal[1, 2, 3, 4, 5, 6, 255] = 255,
@@ -1698,8 +1798,8 @@ class Driver(ArmDriverAbstract):
         Parameters
         ----------
         `joint_index`: Literal[1, 2, 3, 4, 5, 6, 255]
-        - 1~6: calibrate the specified joint.
-        - 255: calibrate all joints.
+        - 1~6: calibrate the specified joint without offset.
+        - 255: calibrate all joints with offset. See the official tutorial for pre-calibration joint poses.
 
         `timeout`: float, optional
         - Timeout in seconds. Default is 1.0.
@@ -1722,34 +1822,77 @@ class Driver(ArmDriverAbstract):
         if joint_index not in self._JOINT_INDEX_LIST:
             raise ValueError(f"Joint index should be {self._JOINT_INDEX_LIST}")
 
-        if joint_index == 255:
-            return self._all_joints_bool(lambda i: self.calibrate_joint(i))
-        else:
-            # Clear previous response
-            self._clear_resp_set_instruction()
+        # Clear previous response
+        self._clear_resp_set_instruction()
 
-            def request() -> None:
-                self._send_msg(
-                    self._MSG_JointConfig(
-                        joint_index=joint_index,
-                        set_motor_current_pos_as_zero=0xAE
-                    )
+        def request() -> None:
+            self._send_msg(
+                self._MSG_JointConfig(
+                    joint_index=joint_index,
+                    set_motor_current_pos_as_zero=0xAE
                 )
-
-            def get_value() -> bool:
-                return (
-                    self._parser.resp_set_instruction.msg.is_set_zero_successfully
-                    == 1
-                )
-
-            res = self._resp_set_instruction_get(
-                request=request,
-                get_value=get_value,
-                instruction_index=0x75,
-                timeout=timeout,
-                stamp_key=f"calibrate_joint:{joint_index}",
             )
-            return bool(res)
+
+        def get_value() -> bool:
+            return (
+                self._parser.resp_set_instruction.msg.is_set_zero_successfully
+                == 1
+            )
+
+        res = self._resp_set_instruction_get(
+            request=request,
+            get_value=get_value,
+            instruction_index=0x75,
+            timeout=timeout,
+            stamp_key=f"calibrate_joint:{joint_index}",
+        )
+        return bool(res)
+
+    def clear_joint_error(
+        self,
+        joint_index: Literal[1, 2, 3, 4, 5, 6, 255] = 255,
+        timeout: float = 1.0,
+    ) -> bool:
+        """Clear joint error code.
+
+        Parameters
+        ----------
+        `joint_index`: Literal[1, 2, 3, 4, 5, 6, 255]
+        - 1~6: clear error code on the specified joint.
+        - 255: clear error code on all joints.
+
+        `timeout`: float, optional
+        - Wait time in seconds. Default is 1.0.
+
+        Returns
+        -------
+        bool
+            True if ACK/response is received within `timeout`, False otherwise.
+
+            Notes
+            -----
+            See `Driver` docstring: Common conventions -> `set_*` return semantics.
+            This API is ACK-only and does not include a read-back verifier.
+        """
+        # Input validation
+        self._ctx._validate_timeout(timeout)
+        if joint_index not in self._JOINT_INDEX_LIST:
+            raise ValueError(f"Joint index should be {self._JOINT_INDEX_LIST}")
+
+        def request() -> None:
+            self._send_msg(
+                self._MSG_JointConfig(
+                    joint_index=joint_index,
+                    clear_joint_err=0xAE,
+                )
+            )
+
+        return self._ack_only_set(
+            request=request,
+            instruction_index=0x75,
+            timeout=timeout,
+            stamp_key=f"clear_joint_error:{joint_index}",
+        )
 
     def set_joint_angle_vel_limits(
         self,
@@ -1804,10 +1947,6 @@ class Driver(ArmDriverAbstract):
         self._ctx._validate_timeout(timeout)
         if joint_index not in self._JOINT_INDEX_LIST:
             raise ValueError(f"Joint index should be {self._JOINT_INDEX_LIST}")
-        # if max_joint_spd is not None and (
-        #     max_joint_spd < 0.0 or max_joint_spd > 3.0
-        # ):
-        #     raise ValueError("Maximum joint speed should be between 0.0 and 3.0")
 
         if joint_index == 255:
             return self._all_joints_bool(
@@ -1899,12 +2038,6 @@ class Driver(ArmDriverAbstract):
         self._ctx._validate_timeout(timeout)
         if joint_index not in self._JOINT_INDEX_LIST:
             raise ValueError(f"Joint index should be {self._JOINT_INDEX_LIST}")
-        # if max_joint_acc is not None and (
-        #     max_joint_acc < 0.0 or max_joint_acc > 12.56
-        # ):
-        #     raise ValueError(
-        #         "Maximum joint acceleration should be between 0.0 and 12.56"
-        #     )
 
         if joint_index == 255:
             return self._all_joints_bool(
@@ -2063,10 +2196,6 @@ class Driver(ArmDriverAbstract):
         """
         # Input validation
         self._ctx._validate_timeout(timeout)
-        # if max_linear_vel is not None and (
-        #     max_linear_vel < 0.0 or max_linear_vel > 3.0
-        # ):
-        #     raise ValueError("Maximum linear velocity should be between 0.0 and 3.0")
 
         # Clear previous response
         self._clear_resp_set_instruction()
@@ -2193,6 +2322,63 @@ class Driver(ArmDriverAbstract):
             check=check,
             timeout=timeout,
             stamp_key="set_crash_protection_rating",
+        )
+
+    def set_joint_assistance_rating(
+        self,
+        joint_index: Literal[1, 2, 3, 4, 5, 6, 255] = 255,
+        rating: Literal[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] = 0,
+        timeout: float = 1.0,
+    ):
+        """Set the joint assistance rating.
+
+        Parameters
+        ----------
+        `joint_index`: Literal[1, 2, 3, 4, 5, 6, 255]
+        - 1~6: set the assistance rating of the specified joint.
+        - 255: set the assistance rating of all joints.
+
+        `rating`: Literal[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        - 0~10: set the assistance rating of the specified joint.
+
+        `timeout`: float, optional
+        - Timeout in seconds. Default is 1.0.
+
+        Returns
+        -------
+        bool
+            True if the rating is set successfully, False otherwise.
+        """
+        self._ctx._validate_timeout(timeout)
+        if joint_index not in self._JOINT_INDEX_LIST:
+            raise ValueError(f"Joint index should be {self._JOINT_INDEX_LIST}")
+        if rating < 0 or rating > 10:
+            raise ValueError("Joint assistance rating should be between 0 and 10")
+
+        self._clear_resp_set_instruction()
+        current_rating = self.get_joint_assistance_rating()
+        if current_rating is None:
+            return False
+
+        if joint_index == 255:
+            joints = [rating] * self._JOINT_NUMS
+        else:
+            joints = current_rating.msg.copy()
+            joints[joint_index - 1] = rating
+
+        def request() -> None:
+            self._send_msg(self._MSG_JointAssistanceRatingConfig(*joints))
+
+        def check() -> bool:
+            res = self.get_joint_assistance_rating()
+            return not (res is None or res.msg != joints)
+
+        return self._ack_and_check_set(
+            request=request,
+            instruction_index=0x87,
+            check=check,
+            timeout=timeout,
+            stamp_key="set_joint_assistance_rating",
         )
 
     def set_flange_vel_acc_limits_to_default(self, timeout: float = 1.0):
@@ -2340,4 +2526,652 @@ class Driver(ArmDriverAbstract):
             instruction_index=0x77,
             timeout=timeout,
             stamp_key="set_links_vel_acc_period_feedback",
+        )
+
+    # -------------------------- CPV --------------------------
+
+    _CPV_VALUE_SCALE = {
+        'po': (1e-3 * DEG2RAD, 1.0 / (1e-3 * DEG2RAD)),
+        'sp': (1e-3, 1e3),
+        'ac': (1e-2, 1e2),
+        'dc': (1e-2, 1e2),
+        'vv': (1e-3, 1e3),
+        'pp': (1e-2, 1e2),
+        'kp': (1e-2, 1e2),
+        'ki': (1e-2, 1e2),
+    }
+
+    def _cpv_get_scale(
+        self,
+        type_: Literal['po', 'sp', 'ac', 'dc', 'vv', 'pp', 'kp', 'ki']
+    ) -> float:
+        return self._CPV_VALUE_SCALE[type_][0]
+
+    def _cpv_set_scale(
+        self,
+        type_: Literal['po', 'sp', 'ac', 'dc', 'vv', 'pp', 'kp', 'ki']
+    ) -> float:
+        return self._CPV_VALUE_SCALE[type_][1]
+
+    def _cpv_po_joints_flag(
+        self,
+        joint_index: Literal[1, 2, 3, 4, 5, 6]
+    ) -> None:
+        if getattr(self._parser, "_cpv_po_joints_flag", None) is None:
+            self._parser._cpv_po_joints_flag = [True] * self._JOINT_NUMS
+        
+        arm_status: Optional[MessageAbstract[ArmMsgFeedbackStatus]] = getattr(
+            self._parser, "arm_status", None
+        )
+        if (arm_status is not None
+            and (self._parser.arm_status.msg.ctrl_mode != self.ARM_STATUS.CtrlMode.CAN_CTRL
+                 or self._parser.arm_status.msg.mode_feedback in [
+                     self.ARM_STATUS.ModeFeedback.MOVE_J,
+                     self.ARM_STATUS.ModeFeedback.MOVE_MIT]
+            ) and not self._parser._cpv_po_joints_flag[joint_index - 1]):
+            self._parser._cpv_po_joints_flag = [True] * self._JOINT_NUMS
+
+    def _move_cpv(
+        self,
+        joint_index: Literal[1, 2, 3, 4, 5, 6],
+        type_: Literal['po', 'sp'],
+        value: float,
+    ) -> None:
+        if joint_index not in self._JOINT_INDEX_LIST[:-1]:
+            raise ValueError(
+                f"Joint index should be {self._JOINT_INDEX_LIST[:-1]}")
+        
+        msg = self._parser._make_cpv_settings_and_queries_msg(
+            joint_index=joint_index,
+            mode='w',
+            type_=type_,
+            value=round(value * self._cpv_set_scale(type_)),
+        )
+        self._cpv_po_joints_flag(joint_index)
+        self._maybe_set_motion_mode('cpv')
+        self._send_msg(msg)
+
+        if type_ == "po" and self._parser._cpv_po_joints_flag[joint_index - 1]:
+            self._send_msg(msg)
+            self._parser._cpv_po_joints_flag[joint_index - 1] = False
+
+    def _get_cpv(
+        self,
+        joint_index: Literal[1, 2, 3, 4, 5, 6],
+        type_: Literal['po', 'sp', 'ac', 'dc', 'vv', 'pp', 'kp', 'ki'],
+        timeout: float = 1.0,
+        min_interval: float = 1.0,
+    ) -> Optional[float]:
+        self._ctx._validate_timeout(timeout)
+        if joint_index not in self._JOINT_INDEX_LIST[:-1]:
+            raise ValueError(
+                f"Joint index should be {self._JOINT_INDEX_LIST[:-1]}")
+
+        def request() -> None:
+            self._cpv_po_joints_flag(joint_index)
+            self._maybe_set_motion_mode('cpv')
+            self._send_msg(
+                self._parser._make_cpv_settings_and_queries_msg(
+                    joint_index=joint_index,
+                    mode='r',
+                    type_=type_,
+                    value=0,
+                )
+            )
+
+        def get_msg() -> Optional[MessageAbstract[ArmMsgFeedbackCPVResponse]]:
+            return getattr(
+                self._parser,
+                f"cpv_response_{joint_index}",
+                None
+            )
+
+        def is_ready() -> bool:
+            msg = get_msg()
+            return (
+                msg is not None
+                and msg.msg.type_value.get(type_) is not None
+            )
+
+        def get_value() -> Optional[float]:
+            msg = get_msg()
+            if msg is None:
+                return None
+            return msg.msg.type_value.get(type_) * self._cpv_get_scale(type_)
+
+        def clear() -> None:
+            msg = get_msg()
+            if msg is not None:
+                msg.msg.type_value.pop(type_, None)
+
+        return self._ctx._request_and_get(
+            request=request,
+            is_ready=is_ready,
+            get_value=get_value,
+            clear=clear,
+            timeout=timeout,
+            min_interval=min_interval,
+            stamp_attr=f"get_cpv_{type_}:{joint_index}",
+        )
+
+    def _set_cpv(
+        self,
+        joint_index: Literal[1, 2, 3, 4, 5, 6],
+        type_: Literal['ac', 'dc', 'vv', 'pp', 'kp', 'ki'],
+        value: float,
+        get: Callable[[Literal[1, 2, 3, 4, 5, 6], float, float], Optional[float]],
+        timeout: float = 1.0,
+    ) -> bool:
+        self._ctx._validate_timeout(timeout)
+        if joint_index not in self._JOINT_INDEX_LIST[:-1]:
+            raise ValueError(
+                f"Joint index should be {self._JOINT_INDEX_LIST[:-1]}")
+
+        value = round(abs(value) * self._cpv_set_scale(type_))
+
+        def request() -> None:
+            self._cpv_po_joints_flag(joint_index)
+            self._maybe_set_motion_mode('cpv')
+            self._send_msg(
+                self._parser._make_cpv_settings_and_queries_msg(
+                    joint_index=joint_index,
+                    mode='w',
+                    type_=type_,
+                    value=value,
+                )
+            )
+
+        def check() -> bool:
+            res = get(joint_index)
+            if res is None:
+                return False
+            return round(abs(res) * self._cpv_set_scale(type_)) == value
+
+        return bool(self._ctx._request_and_get(
+            request=request,
+            is_ready=check,
+            get_value=lambda: True,
+            timeout=timeout,
+            min_interval=0.0,
+            stamp_attr=f"set_cpv_{type_}:{joint_index}",
+        ))
+
+    def move_cpv_pos(
+        self,
+        joint_index: Literal[1, 2, 3, 4, 5, 6],
+        pos: float,
+    ) -> None:
+        """Command joint position in CPV motion mode.
+
+        Parameters
+        ----------
+        `joint_index`: Literal[1, 2, 3, 4, 5, 6]
+
+        `pos`: float
+        - Target joint angle in radians.
+        """
+        lower_limit, upper_limit = self._mit_position_limits(joint_index)
+        if not Validator.is_within_limit(pos, lower_limit, upper_limit):
+            print(
+                f"Warning: Desired position {pos} rad is outside "
+                f"joint {joint_index} limits [{lower_limit}, {upper_limit}] rad. "
+            )
+            pos = Validator.clamp(pos, lower_limit, upper_limit)
+
+        self._move_cpv(
+            joint_index=joint_index,
+            type_='po',
+            value=pos,
+        )
+
+    def move_cpv_vel(
+        self,
+        joint_index: Literal[1, 2, 3, 4, 5, 6],
+        vel: float,
+    ) -> None:
+        """Command joint velocity reference in CPV motion mode.
+
+        Parameters
+        ----------
+        `joint_index`: Literal[1, 2, 3, 4, 5, 6]
+
+        `vel`: float
+        - Desired joint velocity in rad/s.
+        """
+        self._move_cpv(
+            joint_index=joint_index,
+            type_='sp',
+            value=vel,
+        )
+
+    def get_cpv_pos(
+        self,
+        joint_index: Literal[1, 2, 3, 4, 5, 6],
+        timeout: float = 1.0,
+        min_interval: float = 1.0,
+    ) -> Optional[float]:
+        """Read joint position from the CPV feedback channel.
+
+        Issues a CPV read request and waits for the corresponding response
+        field on the parser.
+
+        Parameters
+        ----------
+        `joint_index`: Literal[1, 2, 3, 4, 5, 6]
+
+        `timeout`: float, optional
+        - Wait time in seconds. Default is 1.0.
+
+        `min_interval`: float, optional
+        - Minimum spacing between requests. Default is 1.0.
+
+        Returns
+        -------
+        Optional[float]
+            Joint angle in radians, or None on timeout.
+        """
+        return self._get_cpv(
+            joint_index=joint_index,
+            type_='po',
+            timeout=timeout,
+            min_interval=min_interval,
+        )
+
+    def get_cpv_vel(
+        self,
+        joint_index: Literal[1, 2, 3, 4, 5, 6],
+        timeout: float = 1.0,
+        min_interval: float = 1.0,
+    ) -> Optional[float]:
+        """Read joint velocity from the CPV feedback channel.
+
+        Issues a CPV read request and waits for the corresponding response
+        field on the parser.
+
+        Parameters
+        ----------
+        `joint_index`: Literal[1, 2, 3, 4, 5, 6]
+
+        `timeout`: float, optional
+        - Wait time in seconds. Default is 1.0.
+
+        `min_interval`: float, optional
+        - Minimum spacing between requests. Default is 1.0.
+
+        Returns
+        -------
+        Optional[float]
+            Velocity in rad/s, or None on timeout.
+        """
+        return self._get_cpv(
+            joint_index=joint_index,
+            type_='sp',
+            timeout=timeout,
+            min_interval=min_interval,
+        )
+
+    def get_cpv_acc(
+        self,
+        joint_index: Literal[1, 2, 3, 4, 5, 6],
+        timeout: float = 1.0,
+        min_interval: float = 1.0,
+    ) -> Optional[float]:
+        """Read CPV joint acceleration parameter.
+
+        Parameters
+        ----------
+        `joint_index`: Literal[1, 2, 3, 4, 5, 6]
+
+        `timeout`: float, optional
+        - Wait time in seconds. Default is 1.0.
+
+        `min_interval`: float, optional
+        - Minimum spacing between requests. Default is 1.0.
+
+        Returns
+        -------
+        Optional[float]
+            Acceleration in rad/s^2, or None on timeout.
+        """
+        return self._get_cpv(
+            joint_index=joint_index,
+            type_='ac',
+            timeout=timeout,
+            min_interval=min_interval,
+        )
+
+    def get_cpv_dcc(
+        self,
+        joint_index: Literal[1, 2, 3, 4, 5, 6],
+        timeout: float = 1.0,
+        min_interval: float = 1.0,
+    ) -> Optional[float]:
+        """Read CPV joint deceleration parameter.
+
+        Parameters
+        ----------
+        `joint_index`: Literal[1, 2, 3, 4, 5, 6]
+
+        `timeout`: float, optional
+        - Wait time in seconds. Default is 1.0.
+
+        `min_interval`: float, optional
+        - Minimum spacing between requests. Default is 1.0.
+
+        Returns
+        -------
+        Optional[float]
+            Deceleration in rad/s^2, or None on timeout.
+        """
+        return self._get_cpv(
+            joint_index=joint_index,
+            type_='dc',
+            timeout=timeout,
+            min_interval=min_interval,
+        )
+
+    def get_cpv_cv(
+        self,
+        joint_index: Literal[1, 2, 3, 4, 5, 6],
+        timeout: float = 1.0,
+        min_interval: float = 1.0,
+    ) -> Optional[float]:
+        """Read CPV contour / profile velocity.
+
+        Parameters
+        ----------
+        `joint_index`: Literal[1, 2, 3, 4, 5, 6]
+
+        `timeout`: float, optional
+        - Wait time in seconds. Default is 1.0.
+
+        `min_interval`: float, optional
+        - Minimum spacing between requests. Default is 1.0.
+
+        Returns
+        -------
+        Optional[float]
+            Contour velocity in rad/s, or None on timeout.
+        """
+        return self._get_cpv(
+            joint_index=joint_index,
+            type_='vv',
+            timeout=timeout,
+            min_interval=min_interval,
+        )
+
+    def get_cpv_pp(
+        self,
+        joint_index: Literal[1, 2, 3, 4, 5, 6],
+        timeout: float = 1.0,
+        min_interval: float = 1.0,
+    ) -> Optional[float]:
+        """Read CPV position-loop proportional gain.
+
+        Parameters
+        ----------
+        `joint_index`: Literal[1, 2, 3, 4, 5, 6]
+
+        `timeout`: float, optional
+        - Wait time in seconds. Default is 1.0.
+
+        `min_interval`: float, optional
+        - Minimum spacing between requests. Default is 1.0.
+
+        Returns
+        -------
+        Optional[float]
+            Position-loop Kp, or None on timeout.
+        """
+        return self._get_cpv(
+            joint_index=joint_index,
+            type_='pp',
+            timeout=timeout,
+            min_interval=min_interval,
+        )
+
+    def get_cpv_kp(
+        self,
+        joint_index: Literal[1, 2, 3, 4, 5, 6],
+        timeout: float = 1.0,
+        min_interval: float = 1.0,
+    ) -> Optional[float]:
+        """Read CPV velocity-loop proportional gain.
+
+        Parameters
+        ----------
+        `joint_index`: Literal[1, 2, 3, 4, 5, 6]
+
+        `timeout`: float, optional
+        - Wait time in seconds. Default is 1.0.
+
+        `min_interval`: float, optional
+        - Minimum spacing between requests. Default is 1.0.
+
+        Returns
+        -------
+        Optional[float]
+            Velocity-loop Kp, or None on timeout.
+        """
+        return self._get_cpv(
+            joint_index=joint_index,
+            type_='kp',
+            timeout=timeout,
+            min_interval=min_interval,
+        )
+
+    def get_cpv_ki(
+        self,
+        joint_index: Literal[1, 2, 3, 4, 5, 6],
+        timeout: float = 1.0,
+        min_interval: float = 1.0,
+    ) -> Optional[float]:
+        """Read CPV velocity-loop integral gain.
+
+        Parameters
+        ----------
+        `joint_index`: Literal[1, 2, 3, 4, 5, 6]
+
+        `timeout`: float, optional
+        - Wait time in seconds. Default is 1.0.
+
+        `min_interval`: float, optional
+        - Minimum spacing between requests. Default is 1.0.
+
+        Returns
+        -------
+        Optional[float]
+            Velocity-loop Ki, or None on timeout.
+        """
+        return self._get_cpv(
+            joint_index=joint_index,
+            type_='ki',
+            timeout=timeout,
+            min_interval=min_interval,
+        )
+
+    def set_cpv_acc(
+        self,
+        joint_index: Literal[1, 2, 3, 4, 5, 6],
+        acc: float,
+        timeout: float = 1.0,
+    ) -> bool:
+        """Set CPV joint acceleration and verify by read-back.
+
+        Parameters
+        ----------
+        `joint_index`: Literal[1, 2, 3, 4, 5, 6]
+
+        `acc`: float
+        - Acceleration in rad/s^2.
+
+        `timeout`: float, optional
+        - Wait time in seconds. Default is 1.0.
+
+        Returns
+        -------
+        bool
+            True if the read-back equals ``abs(acc)``, False otherwise.
+        """
+        return self._set_cpv(
+            joint_index=joint_index,
+            type_='ac',
+            value=acc,
+            get=self.get_cpv_acc,
+            timeout=timeout,
+        )
+
+    def set_cpv_dcc(
+        self,
+        joint_index: Literal[1, 2, 3, 4, 5, 6],
+        dcc: float,
+        timeout: float = 1.0,
+    ) -> bool:
+        """Set CPV joint deceleration and verify by read-back.
+
+        Parameters
+        ----------
+        `joint_index`: Literal[1, 2, 3, 4, 5, 6]
+
+        `dcc`: float
+        - Deceleration in rad/s^2.
+
+        `timeout`: float, optional
+        - Wait time in seconds. Default is 1.0.
+
+        Returns
+        -------
+        bool
+            True if the read-back equals ``abs(dcc)``, False otherwise.
+        """
+        return self._set_cpv(
+            joint_index=joint_index,
+            type_='dc',
+            value=dcc,
+            get=self.get_cpv_dcc,
+            timeout=timeout,
+        )
+
+    def set_cpv_cv(
+        self,
+        joint_index: Literal[1, 2, 3, 4, 5, 6],
+        cv: float,
+        timeout: float = 1.0,
+    ) -> bool:
+        """Set CPV contour velocity and verify by read-back.
+
+        Parameters
+        ----------
+        `joint_index`: Literal[1, 2, 3, 4, 5, 6]
+
+        `cv`: float
+        - Contour velocity in rad/s.
+
+        `timeout`: float, optional
+        - Wait time in seconds. Default is 1.0.
+
+        Returns
+        -------
+        bool
+            True if the read-back equals ``abs(cv)``, False otherwise.
+        """
+        return self._set_cpv(
+            joint_index=joint_index,
+            type_='vv',
+            value=cv,
+            get=self.get_cpv_cv,
+            timeout=timeout,
+        )
+
+    def set_cpv_pp(
+        self,
+        joint_index: Literal[1, 2, 3, 4, 5, 6],
+        pp: float,
+        timeout: float = 1.0,
+    ) -> bool:
+        """Set CPV position-loop Kp and verify by read-back.
+
+        Parameters
+        ----------
+        `joint_index`: Literal[1, 2, 3, 4, 5, 6]
+
+        `pp`: float
+        - Position-loop proportional gain.
+
+        `timeout`: float, optional
+        - Wait time in seconds. Default is 1.0.
+
+        Returns
+        -------
+        bool
+            True if the read-back equals ``abs(pp)``, False otherwise.
+        """
+        return self._set_cpv(
+            joint_index=joint_index,
+            type_='pp',
+            value=pp,
+            get=self.get_cpv_pp,
+            timeout=timeout,
+        )
+
+    def set_cpv_kp(
+        self,
+        joint_index: Literal[1, 2, 3, 4, 5, 6],
+        kp: float,
+        timeout: float = 1.0,
+    ) -> bool:
+        """Set CPV velocity-loop Kp and verify by read-back.
+
+        Parameters
+        ----------
+        `joint_index`: Literal[1, 2, 3, 4, 5, 6]
+
+        `kp`: float
+        - Velocity-loop proportional gain.
+
+        `timeout`: float, optional
+        - Wait time in seconds. Default is 1.0.
+
+        Returns
+        -------
+        bool
+            True if the read-back equals ``abs(kp)``, False otherwise.
+        """
+        return self._set_cpv(
+            joint_index=joint_index,
+            type_='kp',
+            value=kp,
+            get=self.get_cpv_kp,
+            timeout=timeout,
+        )
+
+    def set_cpv_ki(
+        self,
+        joint_index: Literal[1, 2, 3, 4, 5, 6],
+        ki: float,
+        timeout: float = 1.0,
+    ) -> bool:
+        """Set CPV velocity-loop Ki and verify by read-back.
+
+        Parameters
+        ----------
+        `joint_index`: Literal[1, 2, 3, 4, 5, 6]
+
+        `ki`: float
+        - Velocity-loop integral gain.
+
+        `timeout`: float, optional
+        - Wait time in seconds. Default is 1.0.
+
+        Returns
+        -------
+        bool
+            True if the read-back equals ``abs(ki)``, False otherwise.
+        """
+        return self._set_cpv(
+            joint_index=joint_index,
+            type_='ki',
+            value=ki,
+            get=self.get_cpv_ki,
+            timeout=timeout,
         )
